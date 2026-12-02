@@ -7,19 +7,31 @@ import SettingsPanel from "./components/SettingsPanel";
 import EvaluationModal from "./components/EvaluationModal";
 import {
   fetchModels,
+  fetchProviderModels,
   fetchDocuments,
   fetchDbStatus,
   uploadDocument,
+  fetchJobStatus,
   deleteDocument,
   resetDatabase,
-  querySyllabus
+  querySyllabus,
+  fetchChatSessions,
+  fetchChatSession,
+  saveChatSession,
+  deleteChatSession,
+  submitFeedback
 } from "./services/api";
 
 export default function App() {
   // Global configuration states
-  const [selectedModel, setSelectedModel] = useState("");
+  const [provider, setProvider] = useState(() => localStorage.getItem("llm_provider") || "ollama");
+  const [apiKey, setApiKey] = useState(() => localStorage.getItem("llm_api_key") || "");
+  const [baseUrl, setBaseUrl] = useState(() => localStorage.getItem("llm_base_url") || "");
+  const [selectedModel, setSelectedModel] = useState(() => localStorage.getItem("llm_model") || "");
   const [localModels, setLocalModels] = useState([]);
   const [ollamaOnline, setOllamaOnline] = useState(false);
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [fetchError, setFetchError] = useState("");
   const [darkMode, setDarkMode] = useState(false);
 
   // UI States
@@ -47,9 +59,31 @@ export default function App() {
   const [messages, setMessages] = useState([]);
   const [inputText, setInputText] = useState("");
   const [streaming, setStreaming] = useState(false);
+  const [followupSuggestions, setFollowupSuggestions] = useState([]);
+  const [targetDocument, setTargetDocument] = useState("");
+  const [chatSessions, setChatSessions] = useState([]);
+  const [activeSessionId, setActiveSessionId] = useState(() => `chat_${Date.now()}`);
 
   const fileInputRef = useRef(null);
   const chatEndRef = useRef(null);
+  const abortControllerRef = useRef(null);
+
+  // Persist provider settings in localStorage
+  useEffect(() => {
+    localStorage.setItem("llm_provider", provider);
+  }, [provider]);
+
+  useEffect(() => {
+    localStorage.setItem("llm_api_key", apiKey);
+  }, [apiKey]);
+
+  useEffect(() => {
+    localStorage.setItem("llm_base_url", baseUrl);
+  }, [baseUrl]);
+
+  useEffect(() => {
+    if (selectedModel) localStorage.setItem("llm_model", selectedModel);
+  }, [selectedModel]);
 
   // Apply dark mode class
   useEffect(() => {
@@ -67,10 +101,24 @@ export default function App() {
 
   // Load system data on startup
   useEffect(() => {
-    loadModels();
+    if (provider !== "ollama" && apiKey) {
+      handleFetchProviderModels();
+    } else {
+      loadModels();
+    }
     loadDocuments();
     loadDbStatus();
+    loadChatSessions();
   }, []);
+
+  const loadChatSessions = async () => {
+    try {
+      const data = await fetchChatSessions();
+      setChatSessions(data.sessions || []);
+    } catch (e) {
+      console.error("Error loading chat sessions:", e);
+    }
+  };
 
   const loadModels = async () => {
     try {
@@ -78,12 +126,99 @@ export default function App() {
       setOllamaOnline(data.online);
       setLocalModels(data.models);
       
-      if (data.online && data.models.length > 0) {
+      if (data.online && data.models.length > 0 && !selectedModel) {
         const preferred = data.models.find(m => m.includes("qwen3") || m.includes("llama3"));
         setSelectedModel(preferred || data.models[0]);
       }
     } catch (e) {
       setOllamaOnline(false);
+    }
+  };
+
+  const handleFetchProviderModels = async () => {
+    setFetchingModels(true);
+    setFetchError("");
+    try {
+      const data = await fetchProviderModels({ provider, apiKey, baseUrl });
+      const fetched = data.models || [];
+      setOllamaOnline(Boolean(data.online));
+      setLocalModels(fetched);
+      if (fetched.length > 0) {
+        if (!fetched.includes(selectedModel)) {
+          setSelectedModel(fetched[0]);
+        }
+      } else {
+        setSelectedModel("");
+        setFetchError("No models returned for this provider.");
+      }
+    } catch (err) {
+      setFetchError(err.message || "Failed to fetch models");
+      setOllamaOnline(false);
+    } finally {
+      setFetchingModels(false);
+    }
+  };
+
+  const handleProviderChange = (nextProvider) => {
+    setProvider(nextProvider);
+    setLocalModels([]);
+    setSelectedModel("");
+    setFetchError("");
+    setOllamaOnline(false);
+  };
+
+  const handleInputChange = (val) => {
+    setInputText(val);
+    if (followupSuggestions.length > 0) {
+      setFollowupSuggestions([]);
+    }
+  };
+
+  const handleNewChat = () => {
+    if (!streaming) {
+      setMessages([]);
+      setFollowupSuggestions([]);
+      setActiveSessionId(`chat_${Date.now()}`);
+    }
+  };
+
+  const handleSelectSession = async (sessionId) => {
+    if (streaming) return;
+    try {
+      const data = await fetchChatSession(sessionId);
+      setActiveSessionId(sessionId);
+      setMessages(data.messages || []);
+      setFollowupSuggestions([]);
+    } catch (e) {
+      console.error("Error loading session:", e);
+    }
+  };
+
+  const handleDeleteSession = async (sessionId) => {
+    try {
+      await deleteChatSession(sessionId);
+      if (activeSessionId === sessionId) {
+        setMessages([]);
+        setActiveSessionId(`chat_${Date.now()}`);
+      }
+      loadChatSessions();
+    } catch (e) {
+      console.error("Error deleting session:", e);
+    }
+  };
+
+  const handleFeedback = async (msgIndex, rating) => {
+    const prevUserMsg = msgIndex > 0 ? messages[msgIndex - 1]?.text || "" : "";
+    try {
+      await submitFeedback({
+        rating,
+        session_id: activeSessionId,
+        message_index: msgIndex,
+        query: prevUserMsg,
+        model: selectedModel
+      });
+    } catch (e) {
+      console.error("Error submitting feedback:", e);
     }
   };
 
@@ -115,10 +250,26 @@ export default function App() {
     setUploadProgress(20);
 
     try {
-      setUploadProgress(50);
-      setUploadStatus("Extracting content and generating vector embeddings...");
-      
-      await uploadDocument(files[0], chunkSize, chunkOverlap);
+      setUploadProgress(30);
+      setUploadStatus("Uploading and queuing document...");
+
+      const uploadRes = await uploadDocument(files[0], chunkSize, chunkOverlap);
+
+      if (uploadRes.job_id) {
+        setUploadStatus("Extracting content and generating embeddings...");
+        let finished = false;
+        while (!finished) {
+          await new Promise((r) => setTimeout(r, 800));
+          const job = await fetchJobStatus(uploadRes.job_id);
+          const pct = Math.min(95, Math.max(35, Math.round((job.progress || 0.3) * 100)));
+          setUploadProgress(pct);
+          if (job.status === "COMPLETED") {
+            finished = true;
+          } else if (job.status === "FAILED") {
+            throw new Error(job.error || "Background indexing failed");
+          }
+        }
+      }
 
       setUploadProgress(100);
       setUploadStatus("Document indexed successfully!");
@@ -169,6 +320,7 @@ export default function App() {
     if (!text.trim() || streaming) return;
 
     setInputText("");
+    setFollowupSuggestions([]);
     
     const userMsg = {
       sender: "user",
@@ -190,16 +342,26 @@ export default function App() {
     setMessages(prev => [...prev, botMsgPlaceholder]);
 
     const startTime = Date.now();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     try {
+      const recentHistory = messages.slice(-6).map((m) => ({
+        sender: m.sender,
+        text: m.text
+      }));
+
       const res = await querySyllabus({
         query: text,
-        provider: "Ollama",
+        provider: provider,
         model: selectedModel,
-        api_key: "",
+        api_key: apiKey,
+        base_url: baseUrl || null,
+        target_document: targetDocument || null,
+        chat_history: recentHistory,
         k: docsToRetrieve,
         temperature: temperature
-      });
+      }, controller.signal);
 
       if (!res.ok) {
         const errorData = await res.json();
@@ -211,6 +373,7 @@ export default function App() {
       let buffer = "";
       let activeSources = [];
       let activeText = "";
+      let currentEvent = null;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -220,13 +383,14 @@ export default function App() {
         const lines = buffer.split("\n");
         buffer = lines.pop() || "";
 
-        let currentEvent = null;
-
         for (let line of lines) {
           if (line.endsWith("\r")) {
             line = line.slice(0, -1);
           }
-          if (!line) continue;
+          if (!line) {
+            currentEvent = null;
+            continue;
+          }
 
           if (line.startsWith("event:")) {
             currentEvent = line.slice(6).trim();
@@ -242,20 +406,34 @@ export default function App() {
                 const updated = [...prev];
                 const last = updated[updated.length - 1];
                 if (last && last.sender === "bot") {
-                  last.sources = activeSources;
+                  updated[updated.length - 1] = { ...last, sources: activeSources };
                 }
                 return updated;
               });
-            } else if (currentEvent === "token") {
-              activeText += data;
+            } else if (currentEvent === "token" || currentEvent === null) {
+              let tokenText = data;
+              try {
+                const parsedToken = JSON.parse(data);
+                if (parsedToken && typeof parsedToken.token === "string") {
+                  tokenText = parsedToken.token;
+                }
+              } catch (_) {}
+              activeText += tokenText;
               setMessages(prev => {
                 const updated = [...prev];
                 const last = updated[updated.length - 1];
                 if (last && last.sender === "bot") {
-                  last.text = activeText;
+                  updated[updated.length - 1] = { ...last, text: activeText };
                 }
                 return updated;
               });
+            } else if (currentEvent === "suggestions") {
+              try {
+                const parsedSuggestions = JSON.parse(data.trim());
+                if (Array.isArray(parsedSuggestions)) {
+                  setFollowupSuggestions(parsedSuggestions.slice(0, 3));
+                }
+              } catch (_) {}
             } else if (currentEvent === "error") {
               const err = JSON.parse(data.trim());
               activeText = `Error: ${err.detail}`;
@@ -263,9 +441,12 @@ export default function App() {
                 const updated = [...prev];
                 const last = updated[updated.length - 1];
                 if (last && last.sender === "bot") {
-                  last.text = activeText;
-                  last.isError = true;
-                  last.isStreaming = false;
+                  updated[updated.length - 1] = {
+                    ...last,
+                    text: activeText,
+                    isError: true,
+                    isStreaming: false
+                  };
                 }
                 return updated;
               });
@@ -279,25 +460,65 @@ export default function App() {
         const updated = [...prev];
         const last = updated[updated.length - 1];
         if (last && last.sender === "bot") {
-          last.responseTime = responseTime;
-          last.isStreaming = false;
+          updated[updated.length - 1] = {
+            ...last,
+            text: activeText || last.text || "The model returned an empty response. Try another model or check your API key/quota.",
+            responseTime,
+            isStreaming: false,
+            model: selectedModel
+          };
         }
+        const firstUser = updated.find((m) => m.sender === "user");
+        const title = firstUser ? firstUser.text.slice(0, 60) : "New Chat";
+        saveChatSession({
+          session_id: activeSessionId,
+          title,
+          messages: updated
+        }).then(() => loadChatSessions()).catch(() => {});
         return updated;
       });
 
     } catch (err) {
-      setMessages(prev => {
-        const updated = [...prev];
-        const last = updated[updated.length - 1];
-        if (last && last.sender === "bot") {
-          last.text = `Could not get response. ${err.message}`;
-          last.isError = true;
-          last.isStreaming = false;
-        }
-        return updated;
-      });
+      if (err.name === "AbortError") {
+        const responseTime = ((Date.now() - startTime) / 1000).toFixed(1) + "s";
+        setMessages(prev => {
+          const updated = [...prev];
+          const last = updated[updated.length - 1];
+          if (last && last.sender === "bot") {
+            updated[updated.length - 1] = {
+              ...last,
+              text: last.text || "*Generation stopped.*",
+              responseTime,
+              isStreaming: false
+            };
+          }
+          return updated;
+        });
+      } else {
+        setMessages(prev => {
+          const updated = [...prev];
+          const last = updated[updated.length - 1];
+          if (last && last.sender === "bot") {
+            updated[updated.length - 1] = {
+              ...last,
+              text: `Could not get response. ${err.message}`,
+              isError: true,
+              isStreaming: false
+            };
+          }
+          return updated;
+        });
+      }
     } finally {
+      abortControllerRef.current = null;
       setStreaming(false);
+    }
+  };
+
+  const handleStopGeneration = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
     }
   };
 
@@ -319,16 +540,16 @@ export default function App() {
       <Sidebar 
         fileInputRef={fileInputRef}
         handleFileUpload={handleFileUpload}
-        selectedModel={selectedModel}
-        setSelectedModel={setSelectedModel}
-        localModels={localModels}
-        ollamaOnline={ollamaOnline}
+        onNewChat={handleNewChat}
+        chatSessions={chatSessions}
+        activeSessionId={activeSessionId}
+        onSelectSession={handleSelectSession}
+        onDeleteSession={handleDeleteSession}
         dbActive={dbActive}
         dbSize={dbSize}
         handleResetDatabase={handleResetDatabase}
         darkMode={darkMode}
         setDarkMode={setDarkMode}
-        openSettings={() => setIsSettingsOpen(true)}
         openEvaluation={() => setShowEvaluation(true)}
       />
       
@@ -336,14 +557,33 @@ export default function App() {
         <ChatSection 
           messages={messages}
           selectedModel={selectedModel}
+          setSelectedModel={setSelectedModel}
+          localModels={localModels}
+          ollamaOnline={ollamaOnline}
+          provider={provider}
+          setProvider={handleProviderChange}
+          apiKey={apiKey}
+          setApiKey={setApiKey}
+          baseUrl={baseUrl}
+          setBaseUrl={setBaseUrl}
+          onFetchModels={handleFetchProviderModels}
+          fetchingModels={fetchingModels}
+          fetchError={fetchError}
+          openSettings={() => setIsSettingsOpen(true)}
           streaming={streaming}
           inputText={inputText}
-          setInputText={setInputText}
+          setInputText={handleInputChange}
           handleSendMessage={handleSendMessage}
+          onStopGeneration={handleStopGeneration}
           handleKeyPress={handleKeyPress}
           clickSuggestedPrompt={clickSuggestedPrompt}
+          followupSuggestions={followupSuggestions}
           chatEndRef={chatEndRef}
           indexedDocsCount={indexedDocs.length}
+          indexedDocs={indexedDocs}
+          targetDocument={targetDocument}
+          setTargetDocument={setTargetDocument}
+          onFeedback={handleFeedback}
           openKnowledgeBase={() => setShowKnowledgeBase(true)}
         />
       </main>

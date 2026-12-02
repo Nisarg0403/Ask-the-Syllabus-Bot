@@ -2,7 +2,7 @@ import os
 from typing import List, Tuple, Dict, Any, Optional
 from langchain_core.documents import Document
 
-DEFAULT_EVIDENCE_THRESHOLD = float(os.getenv("EVIDENCE_THRESHOLD", "0.25"))
+DEFAULT_EVIDENCE_THRESHOLD = 0.20
 
 class Reranker:
     def __init__(self, model_name: str = "ms-marco-TinyBERT-L-2-v2"):
@@ -35,6 +35,7 @@ class Reranker:
 
         if self.ranker:
             try:
+                # Prepare passages for reranking
                 passages = [
                     {
                         "id": idx,

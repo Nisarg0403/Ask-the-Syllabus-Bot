@@ -41,9 +41,9 @@ export default function KnowledgeBase({
             <div className="h-14 w-14 rounded-full bg-background border border-border flex items-center justify-center mb-4 group-hover:scale-105 transition-transform duration-300 shadow-sm">
               <UploadCloud className={`w-6 h-6 ${uploading ? 'text-on-surface-variant' : 'text-primary'}`} />
             </div>
-            <h3 className="text-sm font-semibold text-on-surface mb-2">Drop Syllabus PDFs here or browse</h3>
+            <h3 className="text-sm font-semibold text-on-surface mb-2">Drop Documents here or browse</h3>
             <p className="text-xs text-on-surface-variant max-w-xs leading-relaxed">
-              Files are processed locally and added to your vector store.
+              Supports PDF, DOCX, XLSX, PPTX, MD, and TXT. Files are indexed locally in your vector store.
             </p>
           </div>
 
@@ -113,7 +113,7 @@ export default function KnowledgeBase({
                     <FileText className="w-6 h-6" />
                   </div>
                   <p className="text-sm font-medium text-on-surface mb-1">No documents indexed yet</p>
-                  <p className="text-xs text-on-surface-variant">Upload syllabus PDFs to build your knowledge base.</p>
+                  <p className="text-xs text-on-surface-variant">Upload PDF, DOCX, Excel, PPTX, Markdown, or TXT files to build your knowledge base.</p>
                 </div>
               )}
             </div>

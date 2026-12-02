@@ -3,22 +3,36 @@ import shutil
 import json
 import datetime
 import requests
-from fastapi import APIRouter, UploadFile, File, Form, HTTPException
+from fastapi import APIRouter, UploadFile, File, Form, HTTPException, BackgroundTasks
 from sse_starlette.sse import EventSourceResponse
 
-from app.core.config import DATA_DIR, FAISS_DIR, METADATA_FILE, OLLAMA_BASE_URL
-from app.models.schemas import QueryRequest
+from app.core.config import (
+    DATA_DIR,
+    FAISS_DIR,
+    METADATA_FILE,
+    OLLAMA_BASE_URL,
+    SUPPORTED_EXTENSIONS,
+    MAX_UPLOAD_SIZE_MB,
+    BACKGROUND_INGESTION_ENABLED,
+)
+from app.models.schemas import QueryRequest, FetchModelsRequest, SaveChatRequest, FeedbackRequest
 from app.rag.ingestion import (
     load_metadata,
     save_metadata,
     rebuild_vector_store,
-    calculate_file_checksum
+    calculate_file_checksum,
+    is_supported_document,
+    process_background_ingestion,
+    run_ingestion_pipeline,
 )
 from app.rag.pipeline import (
     load_vector_store,
     retrieve_context,
-    stream_answer
+    stream_answer,
+    generate_followup_questions
 )
+from app.services.llm import fetch_provider_models
+from app.services.chat_store import ChatStore
 
 router = APIRouter(prefix="/api")
 
@@ -89,46 +103,94 @@ async def get_models():
         pass
     return {"online": False, "models": []}
 
+@router.post("/models/fetch")
+async def fetch_models_for_provider(payload: FetchModelsRequest):
+    """Fetch available models dynamically from Ollama, OpenRouter, HuggingFace, or OpenAI-compatible APIs."""
+    try:
+        return fetch_provider_models(
+            provider=payload.provider,
+            api_key=payload.api_key,
+            base_url=payload.base_url
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"Provider connection failed: {str(e)}")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to fetch models: {str(e)}")
+
 @router.post("/upload")
 async def upload_document(
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     chunk_size: int = Form(1000),
     chunk_overlap: int = Form(200)
 ):
-    """Upload a syllabus PDF file, save it to disk, and trigger re-indexing."""
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF files are supported.")
+    """Upload a document (.pdf, .docx, .xlsx, .xls, .pptx, .md, .txt), validate it, and index it asynchronously."""
+    safe_filename = os.path.basename((file.filename or "").strip())
+    if not safe_filename or not is_supported_document(safe_filename):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file format. Supported: {', '.join(SUPPORTED_EXTENSIONS)}"
+        )
 
-    file_path = os.path.join(DATA_DIR, file.filename)
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    max_bytes = MAX_UPLOAD_SIZE_MB * 1024 * 1024
+    if len(content) > max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File exceeds maximum allowed size of {MAX_UPLOAD_SIZE_MB} MB."
+        )
+
+    file_path = os.path.join(DATA_DIR, safe_filename)
+    file_size_mb = max(round(len(content) / (1024 * 1024), 2), 0.01)
+    size_str = f"{file_size_mb} MB"
 
     try:
-        content = await file.read()
-        checksum = calculate_file_checksum(content)
-
-        metadata = load_metadata()
-        existing_doc = metadata.get(file.filename, {})
-        is_duplicate = existing_doc.get("checksum") == checksum and os.path.exists(file_path)
-
         with open(file_path, "wb") as buffer:
             buffer.write(content)
 
-        file_size_bytes = os.path.getsize(file_path)
-        file_size_mb = max(round(file_size_bytes / (1024 * 1024), 2), 0.01)
+        if BACKGROUND_INGESTION_ENABLED:
+            checksum = calculate_file_checksum(content)
+            job_mgr = get_job_manager()
+            job_data = job_mgr.create_job(safe_filename, checksum)
+            job_id = job_data["job_id"]
+            background_tasks.add_task(
+                process_background_ingestion,
+                job_id=job_id,
+                pdf_bytes=content,
+                document_name=safe_filename,
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
+                job_manager=job_mgr
+            )
+            return {
+                "success": True,
+                "job_id": job_id,
+                "status": "QUEUED",
+                "filename": safe_filename,
+                "size": size_str
+            }
 
-        db, num_chunks = rebuild_vector_store(
+        res = await run_ingestion_pipeline(
+            pdf_bytes=content,
+            document_name=safe_filename,
             chunk_size=chunk_size,
-            chunk_overlap=chunk_overlap,
-            force_rebuild=False
+            chunk_overlap=chunk_overlap
         )
-
         return {
             "success": True,
-            "filename": file.filename,
-            "size": f"{file_size_mb} MB",
-            "chunks": num_chunks,
-            "checksum": checksum,
-            "duplicate": is_duplicate
+            "status": res.get("status", "COMPLETED"),
+            "filename": safe_filename,
+            "size": size_str,
+            "chunks": res.get("chunks", 0),
+            "checksum": res.get("checksum", "")
         }
+    except HTTPException:
+        raise
     except Exception as e:
         if os.path.exists(file_path):
             os.remove(file_path)
@@ -136,8 +198,26 @@ async def upload_document(
 
 @router.get("/documents")
 async def get_documents():
-    """List all currently indexed syllabus files and their metadata."""
+    """List all currently indexed syllabus/knowledge base files and their metadata."""
     metadata = load_metadata()
+    updated = False
+
+    if os.path.exists(DATA_DIR):
+        for filename in os.listdir(DATA_DIR):
+            if is_supported_document(filename):
+                if filename not in metadata:
+                    doc_path = os.path.join(DATA_DIR, filename)
+                    file_size_bytes = os.path.getsize(doc_path) if os.path.exists(doc_path) else 0
+                    file_size_mb = max(round(file_size_bytes / (1024 * 1024), 2), 0.01)
+                    metadata[filename] = {
+                        "size": f"{file_size_mb} MB",
+                        "indexed_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    }
+                    updated = True
+
+    if updated:
+        save_metadata(metadata)
+
     docs_list = [
         {
             "filename": filename,
@@ -180,15 +260,16 @@ async def get_document_versions(doc_name: str):
 @router.delete("/documents/{doc_name}")
 async def delete_document(doc_name: str):
     """Delete a document from indexing database and rebuild index."""
-    file_path = os.path.join(DATA_DIR, doc_name)
+    safe_name = os.path.basename(doc_name)
+    file_path = os.path.join(DATA_DIR, safe_name)
     if not os.path.exists(file_path):
         raise HTTPException(status_code=404, detail="Document not found.")
 
     try:
-        db, num_chunks = delete_document_with_registry(doc_name)
+        db, num_chunks = delete_document_with_registry(safe_name)
         return {
             "success": True,
-            "message": f"Successfully deleted {doc_name}.",
+            "message": f"Successfully deleted {safe_name}.",
             "remaining_chunks": num_chunks
         }
     except Exception as e:
@@ -244,12 +325,20 @@ async def get_status():
 
     try:
         manifest_data = IndexManifest().load()
-        num_vectors = manifest_data.num_vectors
-        num_bm25_docs = manifest_data.num_bm25_docs
-        index_version = manifest_data.index_version
-        embedding_model = manifest_data.embedding_model
-        embedding_dim = manifest_data.embedding_dimension
-        manifest_status = "healthy"
+        if manifest_data:
+            num_vectors = manifest_data.get("num_vectors", 0)
+            num_bm25_docs = manifest_data.get("num_bm25_documents", manifest_data.get("num_bm25_docs", 0))
+            index_version = manifest_data.get("schema_version", "1.0.0")
+            embedding_model = manifest_data.get("embedding_model", "all-MiniLM-L6-v2")
+            embedding_dim = manifest_data.get("embedding_dimension", 384)
+            manifest_status = manifest_data.get("status", "healthy")
+        else:
+            num_vectors = 0
+            num_bm25_docs = 0
+            index_version = "1.0.0"
+            embedding_model = "all-MiniLM-L6-v2"
+            embedding_dim = 384
+            manifest_status = "uninitialized"
     except Exception:
         num_vectors = 0
         num_bm25_docs = 0
@@ -261,7 +350,7 @@ async def get_status():
     try:
         job_mgr = get_job_manager()
         all_jobs = job_mgr.get_all_jobs()
-        pending_jobs = sum(1 for j in all_jobs if j.status in ("QUEUED", "PROCESSING"))
+        pending_jobs = sum(1 for j in all_jobs if j.get("status") in ("QUEUED", "PROCESSING"))
     except Exception:
         pending_jobs = 0
 
@@ -301,7 +390,8 @@ async def query_syllabus(payload: QueryRequest):
             query=payload.query,
             db=db,
             k=payload.k,
-            chat_history=payload.chat_history
+            chat_history=payload.chat_history,
+            target_document=payload.target_document
         )
 
         t0 = datetime.datetime.now()
@@ -344,13 +434,30 @@ async def query_syllabus(payload: QueryRequest):
                 model_name=payload.model,
                 api_key=payload.api_key,
                 temperature=payload.temperature,
-                has_sufficient_evidence=has_sufficient_evidence
+                has_sufficient_evidence=has_sufficient_evidence,
+                base_url=payload.base_url,
+                chat_history=payload.chat_history
             )
             for token in generator:
                 if token:
                     yield {
                         "event": "token",
-                        "data": token
+                        "data": json.dumps({"token": token})
+                    }
+
+            if has_sufficient_evidence and retrieved_docs:
+                suggestions = generate_followup_questions(
+                    query=payload.query,
+                    retrieved_docs=retrieved_docs,
+                    llm_provider=payload.provider,
+                    model_name=payload.model,
+                    api_key=payload.api_key,
+                    base_url=payload.base_url
+                )
+                if suggestions:
+                    yield {
+                        "event": "suggestions",
+                        "data": json.dumps(suggestions)
                     }
         except Exception as e:
             yield {
@@ -364,3 +471,42 @@ async def query_syllabus(payload: QueryRequest):
         }
 
     return EventSourceResponse(event_generator())
+
+
+@router.get("/chats")
+async def list_chat_sessions():
+    """List saved chat sessions."""
+    return {"sessions": ChatStore().list_sessions()}
+
+
+@router.get("/chats/{session_id}")
+async def get_chat_session(session_id: str):
+    """Get messages for a specific chat session."""
+    return {"session_id": session_id, "messages": ChatStore().get_session_messages(session_id)}
+
+
+@router.post("/chats")
+async def save_chat_session(payload: SaveChatRequest):
+    """Create or update a persistent chat session."""
+    ChatStore().save_session(payload.session_id, payload.title, payload.messages)
+    return {"success": True, "session_id": payload.session_id}
+
+
+@router.delete("/chats/{session_id}")
+async def delete_chat_session(session_id: str):
+    """Delete a saved chat session."""
+    ChatStore().delete_session(session_id)
+    return {"success": True}
+
+
+@router.post("/feedback")
+async def submit_feedback(payload: FeedbackRequest):
+    """Persist user thumbs-up/down feedback."""
+    ChatStore().save_feedback(
+        rating=payload.rating,
+        session_id=payload.session_id,
+        message_index=payload.message_index,
+        query=payload.query,
+        model=payload.model
+    )
+    return {"success": True}

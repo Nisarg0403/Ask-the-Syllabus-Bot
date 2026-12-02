@@ -47,7 +47,7 @@ DEFAULT_CHUNK_OVERLAP = int(os.getenv("DEFAULT_CHUNK_OVERLAP", "200"))
 DEFAULT_TOP_K = int(os.getenv("DEFAULT_TOP_K", "4"))
 RERANKER_MODEL_NAME = os.getenv("RERANKER_MODEL_NAME", "ms-marco-TinyBERT-L-2-v2")
 RERANKER_CANDIDATE_K = int(os.getenv("RERANKER_CANDIDATE_K", "16"))
-EVIDENCE_THRESHOLD = float(os.getenv("EVIDENCE_THRESHOLD", "0.25"))
+EVIDENCE_THRESHOLD = float(os.getenv("EVIDENCE_THRESHOLD", "0.20"))
 
 # ==============================================================================
 # STORAGE & PERSISTENCE PATHS
@@ -67,6 +67,17 @@ JOBS_FILE = os.getenv("JOBS_FILE", str(BASE_DIR / "storage" / "jobs.json"))
 BACKGROUND_INGESTION_ENABLED = os.getenv("BACKGROUND_INGESTION_ENABLED", "true").lower() in ("true", "1", "yes")
 STRUCTURED_LOGGING_ENABLED = os.getenv("STRUCTURED_LOGGING_ENABLED", "true").lower() in ("true", "1", "yes")
 REQUEST_ID_HEADER = os.getenv("REQUEST_ID_HEADER", "X-Request-ID")
+
+# ==============================================================================
+# SECURITY, MULTI-FORMAT & CHAT PERSISTENCE CONFIGURATION
+# ==============================================================================
+SUPPORTED_EXTENSIONS = (".pdf", ".docx", ".xlsx", ".xls", ".md", ".txt", ".pptx")
+MAX_UPLOAD_SIZE_MB = int(os.getenv("MAX_UPLOAD_SIZE_MB", "25"))
+ALLOWED_ORIGINS = [
+    o.strip() for o in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173,http://localhost:80,http://127.0.0.1:80").split(",") if o.strip()
+]
+RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "60"))
+CHAT_DB_FILE = os.getenv("CHAT_DB_FILE", str(BASE_DIR / "storage" / "chat_history.db"))
 
 # Ensure required storage directories exist
 os.makedirs(DATA_DIR, exist_ok=True)

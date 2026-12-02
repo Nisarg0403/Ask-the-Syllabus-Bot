@@ -14,6 +14,23 @@ export async function fetchModels() {
   return res.json();
 }
 
+export async function fetchProviderModels({ provider, apiKey, baseUrl }) {
+  const res = await fetch(`${API_BASE}/api/models/fetch`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      provider,
+      api_key: apiKey || null,
+      base_url: baseUrl || null
+    })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.detail || "Failed to fetch provider models");
+  }
+  return data;
+}
+
 export async function fetchDocuments() {
   const res = await fetch(`${API_BASE}/api/documents`);
   if (!res.ok) throw new Error("Failed to fetch documents");
@@ -64,16 +81,61 @@ export async function resetDatabase() {
   return res.json();
 }
 
-export async function querySyllabus(payload) {
+export async function querySyllabus(payload, signal) {
   return fetch(`${API_BASE}/api/query`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
+    signal
   });
 }
 
 export async function fetchEvaluationResults() {
   const res = await fetch(`${API_BASE}/api/evaluation/results`);
   if (!res.ok) throw new Error("Failed to fetch evaluation results");
+  return res.json();
+}
+
+export async function fetchJobStatus(jobId) {
+  const res = await fetch(`${API_BASE}/api/jobs/${jobId}`);
+  if (!res.ok) throw new Error("Failed to fetch job status");
+  return res.json();
+}
+
+export async function fetchChatSessions() {
+  const res = await fetch(`${API_BASE}/api/chats`);
+  if (!res.ok) throw new Error("Failed to fetch chat sessions");
+  return res.json();
+}
+
+export async function fetchChatSession(sessionId) {
+  const res = await fetch(`${API_BASE}/api/chats/${sessionId}`);
+  if (!res.ok) throw new Error("Failed to fetch chat session");
+  return res.json();
+}
+
+export async function saveChatSession(payload) {
+  const res = await fetch(`${API_BASE}/api/chats`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) throw new Error("Failed to save chat session");
+  return res.json();
+}
+
+export async function deleteChatSession(sessionId) {
+  const res = await fetch(`${API_BASE}/api/chats/${sessionId}`, { method: "DELETE" });
+  if (!res.ok) throw new Error("Failed to delete chat session");
+  return res.json();
+}
+
+export async function submitFeedback(payload) {
+  const res = await fetch(`${API_BASE}/api/feedback`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) throw new Error("Failed to submit feedback");
   return res.json();
 }

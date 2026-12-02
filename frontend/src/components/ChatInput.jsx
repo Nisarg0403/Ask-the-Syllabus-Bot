@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Send, Paperclip, Sparkles, Search } from "lucide-react";
+import { Send, Square, Paperclip, Sparkles, Search } from "lucide-react";
 
 const COMMON_SYLLABUS_QUERIES = [
   "What is the grading breakdown and policy?",
@@ -15,6 +15,7 @@ export default function ChatInput({
   inputText,
   setInputText,
   handleSendMessage,
+  onStopGeneration,
   handleKeyPress,
   streaming,
   clickSuggestedPrompt,
@@ -112,20 +113,32 @@ export default function ChatInput({
               <span className="text-[10px] text-on-surface-variant font-medium hidden sm:inline-block">
                 Shift + Enter for new line
               </span>
-              <button 
-                onClick={() => {
-                  setShowSuggestions(false);
-                  handleSendMessage();
-                }}
-                disabled={streaming || !inputText.trim()}
-                className={`h-9 w-9 rounded-lg flex items-center justify-center transition-all ${
-                  streaming || !inputText.trim()
-                    ? "bg-surface-variant text-on-surface-variant cursor-not-allowed"
-                    : "bg-primary text-white hover:bg-primary-hover shadow-md"
-                }`}
-              >
-                <Send className="w-4 h-4" />
-              </button>
+              {streaming ? (
+                <button
+                  type="button"
+                  onClick={onStopGeneration}
+                  title="Stop generating"
+                  className="h-9 px-3 rounded-lg flex items-center justify-center gap-1.5 bg-red-500 hover:bg-red-600 text-white shadow-md transition-all text-xs font-semibold"
+                >
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                  <span>Stop</span>
+                </button>
+              ) : (
+                <button 
+                  onClick={() => {
+                    setShowSuggestions(false);
+                    handleSendMessage();
+                  }}
+                  disabled={!inputText.trim()}
+                  className={`h-9 w-9 rounded-lg flex items-center justify-center transition-all ${
+                    !inputText.trim()
+                      ? "bg-surface-variant text-on-surface-variant cursor-not-allowed"
+                      : "bg-primary text-white hover:bg-primary-hover shadow-md"
+                  }`}
+                >
+                  <Send className="w-4 h-4" />
+                </button>
+              )}
             </div>
           </div>
         </div>

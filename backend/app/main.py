@@ -1,10 +1,22 @@
+import time
 import uuid
+from collections import defaultdict, deque
 import uvicorn
 from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 
-from app.core.config import APP_NAME, APP_VERSION, REQUEST_ID_HEADER, validate_config, HOST, PORT
+from app.core.config import (
+    APP_NAME,
+    APP_VERSION,
+    REQUEST_ID_HEADER,
+    validate_config,
+    HOST,
+    PORT,
+    ALLOWED_ORIGINS,
+    RATE_LIMIT_PER_MINUTE,
+)
 from app.core.logging_config import app_logger, request_id_var
 from app.api.routes import router
 from app.services.jobs import get_job_manager
@@ -33,11 +45,30 @@ app = FastAPI(
 # CORS middleware configuration
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Sliding-window rate limiter for expensive endpoints (/api/query, /api/upload)
+_RATE_BUCKETS = defaultdict(deque)
+
+@app.middleware("http")
+async def rate_limit_middleware(request: Request, call_next):
+    if request.method == "POST" and request.url.path in ("/api/query", "/api/upload"):
+        client_ip = request.client.host if request.client else "unknown"
+        now = time.time()
+        bucket = _RATE_BUCKETS[client_ip]
+        while bucket and now - bucket[0] > 60.0:
+            bucket.popleft()
+        if len(bucket) >= RATE_LIMIT_PER_MINUTE:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Rate limit exceeded. Please wait a moment before retrying."}
+            )
+        bucket.append(now)
+    return await call_next(request)
 
 # Request ID & Logging Middleware
 @app.middleware("http")
