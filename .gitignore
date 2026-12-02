@@ -40,6 +40,7 @@ frontend/.oxlintrc.json
 data/
 storage/
 scratch/
+docs/reports/
 backend/app/evaluation/results/*.json
 
 # Local databases and vector files
